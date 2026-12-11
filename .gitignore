@@ -1,0 +1,9 @@
+/*
+!/src/
+!/assets/
+!/Cargo.toml
+!/Cargo.lock
+!/build.rs
+!/app.rc
+!/README.md
+!/.gitignore
