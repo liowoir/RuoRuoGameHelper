@@ -20,7 +20,14 @@ pub fn status() -> String {
 }
 
 fn set_status(s: impl Into<String>) {
-    *STATUS.lock().unwrap() = s.into();
+    let s = s.into();
+    // 結果留一份在 update.log，方便查有沒有更新成功
+    if s != "檢查中…" {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(crate::app_dir().join("update.log")) {
+            let _ = std::io::Write::write_all(&mut f, format!("{}  [{}] {}\n", crate::now(), VERSION, s).as_bytes());
+        }
+    }
+    *STATUS.lock().unwrap() = s;
 }
 
 pub fn set_games(list: &[String]) {
