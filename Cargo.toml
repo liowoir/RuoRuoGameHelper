@@ -1,12 +1,13 @@
 [package]
 name = "RuoRuoGameHelper"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 
 [dependencies]
 base64 = "0.23.1"
 chrono = "0.4.45"
-eframe = "0.37.0"
+# 用 OpenGL 繪圖：wgpu 在顯示記憶體吃緊時會直接讓程式當掉
+eframe = { version = "0.37.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "glow"] }
 native-tls = "0.2.18"
 regex = "1.13.1"
 reqwest = { version = "0.13.5", features = ["blocking", "json"] }

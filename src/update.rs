@@ -101,23 +101,66 @@ fn download(rel: &Release, dest: &Path) -> Result<(), String> {
     std::fs::write(dest, &bytes).map_err(|e| e.to_string())
 }
 
-// 執行中的 exe 不能覆蓋但可以改名：現行 → .old，.new → 現行；失敗就還原
-fn swap(cur: &Path, new: &Path) -> Result<(), String> {
-    let old = cur.with_extension("old");
-    let _ = std::fs::remove_file(&old);
-    std::fs::rename(cur, &old).map_err(|e| e.to_string())?;
-    if let Err(e) = std::fs::rename(new, cur) {
-        let _ = std::fs::rename(&old, cur);
-        return Err(e.to_string());
-    }
-    Ok(())
+// 換版不改名、不搬移原本的 exe：直接把新內容寫進同一個檔案，
+// 釘選與捷徑認的還是同一個檔。執行中的 exe 寫不進去，所以由下載回來的新版代寫。
+const HELPER_EXT: &str = "update.exe";
+
+fn overwrite(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new().write(true).truncate(true).open(target)?;
+    std::io::Write::write_all(&mut f, bytes)?;
+    f.sync_all()
 }
 
-pub fn cleanup_old() {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = std::fs::remove_file(exe.with_extension("old"));
-        let _ = std::fs::remove_file(exe.with_extension("new"));
+// 寫失敗就把備份內容寫回去
+fn install(src: &Path, target: &Path, wait: Duration) -> Result<(), String> {
+    let new = std::fs::read(src).map_err(|e| e.to_string())?;
+    let backup = std::fs::read(target).map_err(|e| e.to_string())?;
+    std::fs::write(target.with_extension("old"), &backup).map_err(|e| e.to_string())?;
+    let until = std::time::Instant::now() + wait;
+    loop {
+        match overwrite(target, &new) {
+            Ok(()) => return Ok(()),
+            // 舊程式還沒結束，檔案仍被佔用
+            Err(_) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(300)),
+            Err(e) => {
+                if std::fs::read(target).is_ok_and(|now| now != backup) {
+                    let _ = overwrite(target, &backup);
+                }
+                return Err(e.to_string());
+            }
+        }
     }
+}
+
+// --finish-update <原本的 exe> [--tray]：由新版的暫存檔執行
+pub fn finish_update(target: &Path, tray: bool) {
+    let r = std::env::current_exe().map_err(|e| e.to_string()).and_then(|me| install(&me, target, Duration::from_secs(60)));
+    if let Err(e) = r {
+        set_status(format!("更新失敗：{}", e));
+    }
+    let mut cmd = std::process::Command::new(target);
+    if tray {
+        cmd.arg("--tray");
+    }
+    let _ = cmd.spawn();
+}
+
+// 代寫的那一份可能還沒結束，刪不掉就過一下再試
+pub fn cleanup_old() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            let left = ["old", "new", HELPER_EXT].iter().filter(|x| {
+                let p = exe.with_extension(x);
+                let _ = std::fs::remove_file(&p);
+                p.exists()
+            });
+            if left.count() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
 }
 
 // 回傳 true 代表要稍後再試（遊戲中）
@@ -140,21 +183,25 @@ fn run_once() -> bool {
     }
     set_status(format!("下載 {} 中…", rel.tag));
     let result = std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
-        let new = exe.with_extension("new");
+        let new = exe.with_extension(HELPER_EXT);
         download(&rel, &new)?;
         if gaming() {
             return Err("遊戲剛啟動，稍後再換版".into());
         }
-        swap(&exe, &new)?;
-        // 新程式啟動後會通知這一份結束
-        let mut cmd = std::process::Command::new(&exe);
+        let mut cmd = std::process::Command::new(&new);
+        cmd.arg("--finish-update").arg(&exe);
         if !crate::main_window_visible() {
             cmd.arg("--tray");
         }
         cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
     });
     match result {
-        Ok(()) => set_status(format!("已換成 {}，重新啟動中…", rel.tag)),
+        Ok(()) => {
+            // 自己先結束，新版暫存檔才寫得進原本的檔案
+            set_status(format!("換成 {}，重新啟動中…", rel.tag));
+            crate::mouse::release_clip();
+            std::process::exit(0);
+        }
         Err(e) => set_status(format!("更新失敗：{}", e)),
     }
     false
@@ -198,17 +245,20 @@ mod tests {
     }
 
     #[test]
-    fn swaps_files() {
+    fn installs_into_same_file() {
         let d = std::env::temp_dir().join(format!("rrgh_swap_{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
-        let (cur, new) = (d.join("a.exe"), d.join("a.new"));
-        std::fs::write(&cur, "old").unwrap();
+        let (cur, new, link) = (d.join("a.exe"), d.join("a.update.exe"), d.join("link"));
+        std::fs::write(&cur, "old version").unwrap();
         std::fs::write(&new, "new").unwrap();
-        swap(&cur, &new).unwrap();
-        assert_eq!(std::fs::read_to_string(&cur).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(d.join("a.old")).unwrap(), "old");
+        std::fs::hard_link(&cur, &link).unwrap();
+        install(&new, &cur, Duration::ZERO).unwrap();
+        // 硬連結看得到新內容，代表寫的是同一個檔案
+        assert_eq!(std::fs::read_to_string(&link).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(d.join("a.old")).unwrap(), "old version");
         // 沒有新檔時要保留原檔
-        assert!(swap(&cur, &new).is_err());
+        std::fs::remove_file(&new).unwrap();
+        assert!(install(&new, &cur, Duration::ZERO).is_err());
         assert_eq!(std::fs::read_to_string(&cur).unwrap(), "new");
         let _ = std::fs::remove_dir_all(&d);
     }

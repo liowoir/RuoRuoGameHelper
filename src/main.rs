@@ -1279,6 +1279,12 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     let start_hidden = std::env::args().any(|a| a == "--tray");
+    // 自動更新的後半段，不能走下面的接手流程
+    let mut args = std::env::args_os().skip_while(|a| a != "--finish-update").skip(1);
+    if let Some(target) = args.next() {
+        update::finish_update(std::path::Path::new(&target), start_hidden);
+        return Ok(());
+    }
     takeover::take_over(); // 關掉原本執行中的程式再接手
     update::cleanup_old();
     set_app_user_model_id();
