@@ -3,8 +3,10 @@
 //    - 一般門檻 MAX_JUMP；擋到一筆後 BURST_MS 毫秒內門檻降為 BURST_JUMP，把同一串殘餘暴衝也擋掉
 //    - 程式注入的輸入（遠端桌面等）一律不擋；hook 內不做 I/O
 // 2. 遊戲中鎖定滑鼠：清單中的遊戲（預設 LOL）視窗在最前面時，把游標限制在遊戲畫面內；切走或縮小就放開。
+// 3. 防止連點：同一顆按鍵放開後極短時間內又按下，視為微動彈跳，連同對應的放開一起丟掉。
+//    暴衝過濾與防止連點可各自選擇套用在整個電腦，或只在清單中的程式於最前面時。
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -23,6 +25,69 @@ const BURST_MS: u64 = 250;
 pub static BLOCKED: AtomicU64 = AtomicU64::new(0);
 pub static EPISODES: AtomicU64 = AtomicU64::new(0);
 pub static CLIPPING: AtomicBool = AtomicBool::new(false);
+
+// 套用範圍：true = 僅限清單中的程式
+pub static GUARD_LIST_ONLY: AtomicBool = AtomicBool::new(false);
+pub static CHATTER_LIST_ONLY: AtomicBool = AtomicBool::new(false);
+// 最前面是不是清單中的程式（每 20ms 更新，hook 只讀這個值）
+static FG_IN_LIST: AtomicBool = AtomicBool::new(false);
+
+pub static CHATTER_ON: AtomicBool = AtomicBool::new(true);
+pub static CHATTER_MS: AtomicU32 = AtomicU32::new(50);
+pub static CHATTER_BLOCKED: AtomicU64 = AtomicU64::new(0);
+
+fn in_scope(list_only: &AtomicBool) -> bool {
+    !list_only.load(Ordering::Relaxed) || FG_IN_LIST.load(Ordering::Relaxed)
+}
+
+const BUTTON_NAMES: [&str; 5] = ["左鍵", "右鍵", "中鍵", "側鍵1", "側鍵2"];
+
+#[derive(Clone, Copy)]
+struct Button {
+    last_up: Option<u32>,
+    eat_up: bool,
+}
+
+struct Chatter([Button; 5]);
+
+impl Chatter {
+    const fn new() -> Self {
+        Chatter([Button { last_up: None, eat_up: false }; 5])
+    }
+
+    // 回傳 Some(距上次放開的毫秒數) 代表這個事件要丟掉；time 是系統給的毫秒計數，會繞回
+    fn event(&mut self, i: usize, down: bool, time: u32, limit: u32, active: bool) -> Option<u32> {
+        let b = &mut self.0[i];
+        if down {
+            let gap = time.wrapping_sub(b.last_up?);
+            b.eat_up = active && gap < limit;
+            b.eat_up.then_some(gap)
+        } else {
+            // 被丟掉的按下，它的放開也要丟（不論範圍是否剛好改變）
+            let eat = std::mem::take(&mut b.eat_up);
+            b.last_up = Some(time);
+            eat.then_some(0)
+        }
+    }
+}
+
+static CHATTER: Mutex<Chatter> = Mutex::new(Chatter::new());
+
+// 滑鼠按鍵訊息 → (按鍵編號, 是否按下)
+fn button_of(msg: u32, mouse_data: u32) -> Option<(usize, bool)> {
+    let x = if (mouse_data >> 16) == 2 { 4 } else { 3 };
+    Some(match msg {
+        WM_LBUTTONDOWN => (0, true),
+        WM_LBUTTONUP => (0, false),
+        WM_RBUTTONDOWN => (1, true),
+        WM_RBUTTONUP => (1, false),
+        WM_MBUTTONDOWN => (2, true),
+        WM_MBUTTONUP => (2, false),
+        WM_XBUTTONDOWN => (x, true),
+        WM_XBUTTONUP => (x, false),
+        _ => return None,
+    })
+}
 
 // 目前要鎖定的遊戲視窗與畫面區域，給 hook 在每筆移動生效前檢查（0 = 沒有鎖定）
 static LOCK_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -69,7 +134,23 @@ fn dist(a: POINT, b: POINT) -> i64 {
 }
 
 unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if code >= 0 && wp.0 as u32 == WM_MOUSEMOVE && GUARD_ON.load(Ordering::Relaxed) {
+    if code >= 0 {
+        let s = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        if s.flags & LLMHF_INJECTED == 0 {
+            if let Some((i, down)) = button_of(wp.0 as u32, s.mouseData) {
+                let on = CHATTER_ON.load(Ordering::Relaxed) && in_scope(&CHATTER_LIST_ONLY);
+                let dropped = CHATTER.try_lock().ok().and_then(|mut c| c.event(i, down, s.time, CHATTER_MS.load(Ordering::Relaxed), on));
+                if let Some(gap) = dropped {
+                    if down {
+                        CHATTER_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                        log(format!("擋下連點：{}（放開後 {}ms 又按下）", BUTTON_NAMES[i], gap));
+                    }
+                    return LRESULT(1);
+                }
+            }
+        }
+    }
+    if code >= 0 && wp.0 as u32 == WM_MOUSEMOVE && GUARD_ON.load(Ordering::Relaxed) && in_scope(&GUARD_LIST_ONLY) {
         let s = &*(lp.0 as *const MSLLHOOKSTRUCT);
         if s.flags & LLMHF_INJECTED == 0 {
             // 只管實體滑鼠
@@ -148,7 +229,10 @@ pub fn spawn() {
     // 遊戲中鎖定滑鼠
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_millis(20));
-        let target = if CLIP_ON.load(Ordering::Relaxed) { game_client_rect() } else { None };
+        // 就算沒開鎖定，也要知道最前面是不是清單中的程式（套用範圍用）
+        let found = game_client_rect();
+        FG_IN_LIST.store(found.is_some(), Ordering::Relaxed);
+        let target = if CLIP_ON.load(Ordering::Relaxed) { found } else { None };
         unsafe {
             match target {
                 Some(r) => {
@@ -293,5 +377,37 @@ pub fn release_clip() {
         unsafe {
             let _ = ClipCursor(None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_bounce_and_its_release() {
+        let mut c = Chatter::new();
+        assert_eq!(c.event(0, true, 1000, 50, true), None);
+        assert_eq!(c.event(0, false, 1080, 50, true), None);
+        assert_eq!(c.event(0, true, 1090, 50, true), Some(10));
+        assert!(c.event(0, false, 1095, 50, true).is_some());
+        // 連續彈跳：以最後一次放開起算
+        assert_eq!(c.event(0, true, 1120, 50, true), Some(25));
+        assert!(c.event(0, false, 1125, 50, true).is_some());
+        // 正常的雙擊放行
+        assert_eq!(c.event(0, true, 1225, 50, true), None);
+        assert_eq!(c.event(0, false, 1300, 50, true), None);
+    }
+
+    #[test]
+    fn buttons_scope_and_wraparound() {
+        let mut c = Chatter::new();
+        assert_eq!(c.event(0, false, u32::MAX - 5, 50, true), None);
+        assert_eq!(c.event(1, true, 3, 50, true), None); // 另一顆按鍵不受影響
+        assert_eq!(c.event(0, true, 3, 50, true), Some(9)); // 計數繞回
+        // 範圍在按住時改變，對應的放開仍要丟
+        assert!(c.event(0, false, 8, 50, false).is_some());
+        assert_eq!(c.event(0, true, 10, 50, false), None); // 不在範圍內就不擋
+        assert_eq!(c.event(0, false, 20, 50, false), None);
     }
 }

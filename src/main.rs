@@ -39,6 +39,11 @@ struct Config {
     clip_on: bool,
     max_jump: i64,
     clip_games: Vec<String>,
+    // 套用範圍：false = 整個電腦，true = 僅限清單中的程式
+    guard_list_only: bool,
+    chatter_on: bool,
+    chatter_ms: u32,
+    chatter_list_only: bool,
     auto_update: bool,
     debug_log: bool,
 }
@@ -63,6 +68,10 @@ impl Default for Config {
             clip_on: true,
             max_jump: 300,
             clip_games: vec!["League of Legends.exe".into()],
+            guard_list_only: false,
+            chatter_on: true,
+            chatter_ms: 50,
+            chatter_list_only: false,
             auto_update: true,
             debug_log: false,
         }
@@ -874,12 +883,30 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+// 套用範圍的兩個選項
+fn scope_row(ui: &mut egui::Ui, list_only: &mut bool, list_empty: bool) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("套用範圍：");
+        changed |= ui.radio_value(list_only, false, "整個電腦").changed();
+        changed |= ui.radio_value(list_only, true, "僅限滑鼠鎖定清單內的程式（在最前面時）").changed();
+    });
+    if *list_only && list_empty {
+        ui.colored_label(egui::Color32::from_rgb(230, 170, 60), "清單是空的，目前不會作用。");
+    }
+    changed
+}
+
 fn apply_mouse_cfg(c: &Config) {
     use std::sync::atomic::Ordering::Relaxed;
     mouse::GUARD_ON.store(c.guard_on, Relaxed);
     mouse::CLIP_ON.store(c.clip_on, Relaxed);
     mouse::MAX_JUMP.store(c.max_jump.clamp(150, 2000), Relaxed);
     mouse::set_clip_games(&c.clip_games);
+    mouse::GUARD_LIST_ONLY.store(c.guard_list_only, Relaxed);
+    mouse::CHATTER_ON.store(c.chatter_on, Relaxed);
+    mouse::CHATTER_MS.store(c.chatter_ms.clamp(10, 200), Relaxed);
+    mouse::CHATTER_LIST_ONLY.store(c.chatter_list_only, Relaxed);
     update::set_games(&c.clip_games);
     update::AUTO.store(c.auto_update, Relaxed);
     DEBUG_LOG.store(c.debug_log, Relaxed);
@@ -925,11 +952,22 @@ impl App {
             changed |= ui.add(egui::Slider::new(&mut self.edit.max_jump, 150..=1000)).changed();
         });
         ui.small("預設 300。正常快速甩動約 200 左右；若快速甩動被吃掉，把門檻調高。遠端桌面等程式注入的移動不會被擋。");
+        changed |= scope_row(ui, &mut self.edit.guard_list_only, self.edit.clip_games.is_empty());
         ui.label(format!(
             "本次執行已擋下 {} 次暴衝（共 {} 筆移動）",
             mouse::EPISODES.load(Relaxed),
             mouse::BLOCKED.load(Relaxed)
         ));
+        ui.separator();
+        ui.heading("防止連點");
+        changed |= ui.checkbox(&mut self.edit.chatter_on, "啟用（按鍵放開後極短時間內又按下，當成滑鼠彈跳丟掉）").changed();
+        ui.horizontal(|ui| {
+            ui.label("間隔門檻（毫秒）");
+            changed |= ui.add(egui::Slider::new(&mut self.edit.chatter_ms, 10..=150)).changed();
+        });
+        ui.small("預設 50。還是會連點就調高；故意快速連按被吃掉就調低。左、右、中鍵與側鍵都適用。按住拖曳中途彈跳仍會讓拖曳中斷。");
+        changed |= scope_row(ui, &mut self.edit.chatter_list_only, self.edit.clip_games.is_empty());
+        ui.label(format!("本次執行已擋下 {} 次連點", mouse::CHATTER_BLOCKED.load(Relaxed)));
         if ui.button("開啟記錄資料夾").clicked() {
             let _ = std::process::Command::new("explorer.exe").arg(app_dir().join("mouse_guard")).spawn();
         }
@@ -944,7 +982,7 @@ impl App {
             ui.label("狀態：未鎖定");
         }
         ui.add_space(6.0);
-        ui.label("鎖定滑鼠的遊戲：");
+        ui.label("程式清單（滑鼠鎖定與上面的「僅限清單內的程式」共用）：");
         let mut remove = None;
         egui::Frame::group(ui.style()).show(ui, |ui| {
             if self.edit.clip_games.is_empty() {
@@ -1314,4 +1352,16 @@ fn main() -> eframe::Result {
     };
     // 視窗狀態檔以 APP_ID 區分，不會與其他 eframe 程式共用
     eframe::run_native(APP_ID, opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_config_applies_to_whole_computer() {
+        let c: Config = serde_json::from_str("{}").unwrap();
+        assert!(!c.guard_list_only && !c.chatter_list_only && c.chatter_on);
+        assert_eq!(c.chatter_ms, 50);
+    }
 }
