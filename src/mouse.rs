@@ -33,14 +33,16 @@ pub static CHATTER_LIST_ONLY: AtomicBool = AtomicBool::new(false);
 static FG_IN_LIST: AtomicBool = AtomicBool::new(false);
 
 pub static CHATTER_ON: AtomicBool = AtomicBool::new(true);
-pub static CHATTER_MS: AtomicU32 = AtomicU32::new(50);
+// 每顆按鍵各自設定：是否防連點、間隔門檻（毫秒）；左、右、中、側1、側2
+pub static CHATTER_BTN_ON: [AtomicBool; 5] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(true), AtomicBool::new(false), AtomicBool::new(false)];
+pub static CHATTER_BTN_MS: [AtomicU32; 5] = [AtomicU32::new(50), AtomicU32::new(50), AtomicU32::new(50), AtomicU32::new(50), AtomicU32::new(50)];
 pub static CHATTER_BLOCKED: AtomicU64 = AtomicU64::new(0);
 
 fn in_scope(list_only: &AtomicBool) -> bool {
     !list_only.load(Ordering::Relaxed) || FG_IN_LIST.load(Ordering::Relaxed)
 }
 
-const BUTTON_NAMES: [&str; 5] = ["左鍵", "右鍵", "中鍵", "側鍵1", "側鍵2"];
+pub const BUTTON_NAMES: [&str; 5] = ["左鍵", "右鍵", "中鍵", "側鍵1", "側鍵2"];
 
 #[derive(Clone, Copy)]
 struct Button {
@@ -138,8 +140,8 @@ unsafe extern "system" fn hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let s = &*(lp.0 as *const MSLLHOOKSTRUCT);
         if s.flags & LLMHF_INJECTED == 0 {
             if let Some((i, down)) = button_of(wp.0 as u32, s.mouseData) {
-                let on = CHATTER_ON.load(Ordering::Relaxed) && in_scope(&CHATTER_LIST_ONLY);
-                let dropped = CHATTER.try_lock().ok().and_then(|mut c| c.event(i, down, s.time, CHATTER_MS.load(Ordering::Relaxed), on));
+                let on = CHATTER_ON.load(Ordering::Relaxed) && CHATTER_BTN_ON[i].load(Ordering::Relaxed) && in_scope(&CHATTER_LIST_ONLY);
+                let dropped = CHATTER.try_lock().ok().and_then(|mut c| c.event(i, down, s.time, CHATTER_BTN_MS[i].load(Ordering::Relaxed), on));
                 if let Some(gap) = dropped {
                     if down {
                         CHATTER_BLOCKED.fetch_add(1, Ordering::Relaxed);
@@ -222,17 +224,59 @@ pub fn spawn() {
                 return;
             }
         }
+        let mut kb = match SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst.map(|h| h.into()), 0) {
+            Ok(h) => {
+                log(format!("鍵盤 hook 啟動（{}）", if crate::admin::is_elevated() { "管理員權限" } else { "一般權限" }));
+                Some(h)
+            }
+            Err(e) => {
+                log(format!("鍵盤 hook 安裝失敗 {}", e));
+                None
+            }
+        };
+        // 低階 hook 是「最後安裝的先看到」。vmconnect 這類程式在取得鍵盤時才裝自己的 hook，
+        // 會排在我們前面把按鍵吃掉；所以鎖定期間定期重裝，讓我們永遠排在最前面。
+        SetTimer(None, 0, 300, None);
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            if m.message == WM_TIMER && CLIPPING.load(Ordering::Relaxed) {
+                if let Some(old) = kb.take() {
+                    let _ = UnhookWindowsHookEx(old);
+                }
+                kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_hook), hinst.map(|h| h.into()), 0).ok();
+            }
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
     });
+
+    spawn_raw_keys();
 
     // 遊戲中鎖定滑鼠
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_millis(20));
+        static LAST_DIAG: Mutex<Option<(Instant, u64, u64)>> = Mutex::new(None);
+        if CLIPPING.load(Ordering::Relaxed) {
+            if let Ok(mut d) = LAST_DIAG.lock() {
+                let (r, k) = (EV_RAW.load(Ordering::Relaxed), EV_HOOK.load(Ordering::Relaxed));
+                if d.map(|(t, ..)| t.elapsed() >= Duration::from_secs(1)).unwrap_or(true) {
+                    if d.map(|(_, a, b)| (a, b) != (r, k)).unwrap_or(false) {
+                        log(format!("  鎖定中累計按鍵事件 raw={} hook={}", r, k));
+                    }
+                    *d = Some((Instant::now(), r, k));
+                }
+            }
+        }
         // 就算沒開鎖定，也要知道最前面是不是清單中的程式（套用範圍用）
         let found = game_client_rect();
         FG_IN_LIST.store(found.is_some(), Ordering::Relaxed);
-        let target = if CLIP_ON.load(Ordering::Relaxed) { found } else { None };
+        // 解鎖後只在同一個視窗仍在最前面時維持；切走就清掉，切回來會重新鎖定
+        let fg = unsafe { GetForegroundWindow().0 as isize };
+        let un = UNLOCKED_HWND.load(Ordering::Relaxed);
+        if un != 0 && fg != un {
+            UNLOCKED_HWND.store(0, Ordering::Relaxed);
+        }
+        let target = if CLIP_ON.load(Ordering::Relaxed) && !(un != 0 && fg == un) { found } else { None };
         unsafe {
             match target {
                 Some(r) => {
@@ -264,33 +308,27 @@ pub static CLIP_GAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 // 目前鎖定中的遊戲（顯示用）
 pub static CLIP_TARGET: Mutex<String> = Mutex::new(String::new());
 
+// 「只鎖畫面區」的程式（預設空：整個視窗都可以移動，選單與工具列碰得到）
+pub static INNER_GAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn set_inner_games(list: &[String]) {
+    *INNER_GAMES.lock().unwrap() = list.iter().map(|s| s.trim().to_lowercase()).collect();
+}
+
 pub fn set_clip_games(list: &[String]) {
     let v: Vec<String> = list.iter().map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()).collect();
     *CLIP_GAMES.lock().unwrap() = v;
 }
 
 // 視窗所屬程式的執行檔名稱（例如 "League of Legends.exe"）
-fn window_exe(h: HWND) -> Option<(u32, String)> {
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
-    unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(h, Some(&mut pid));
-        if pid == 0 {
-            return None;
-        }
-        let ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 520];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(ph, PROCESS_NAME_WIN32, windows::core::PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
-        let _ = CloseHandle(ph);
-        if !ok {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        let name = full.rsplit(['\\', '/']).next().unwrap_or("").to_string();
-        Some((pid, name))
+pub fn window_exe(h: HWND) -> Option<(u32, String)> {
+    // 不可 OpenProcess：視窗可能屬於 Riot／Vanguard 保護的程式（原因見 procs.rs）
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
     }
+    Some((pid, crate::procs::name_of(pid)?))
 }
 
 // 目前有視窗的程式（給設定頁挑選用；只列執行檔名稱，不讀視窗標題內容）
@@ -320,6 +358,27 @@ pub fn running_exes() -> Vec<String> {
     out.sort_by_key(|s| s.to_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
+}
+
+// 找第一個看得見、類別名稱相符的子視窗（只讀視窗類別，不碰其他程式）
+unsafe fn find_child(parent: HWND, class: &str) -> Option<HWND> {
+    struct Ctx {
+        class: Vec<u16>,
+        found: Option<HWND>,
+    }
+    unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> windows::core::BOOL {
+        let c = unsafe { &mut *(lp.0 as *mut Ctx) };
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut buf) }.max(0) as usize;
+        if buf[..n] == c.class[..] && unsafe { IsWindowVisible(h) }.as_bool() {
+            c.found = Some(h);
+            return false.into();
+        }
+        true.into()
+    }
+    let mut ctx = Ctx { class: class.encode_utf16().collect(), found: None };
+    let _ = unsafe { EnumChildWindows(Some(parent), Some(cb), LPARAM(&mut ctx as *mut _ as isize)) };
+    ctx.found
 }
 
 // 清單中的遊戲視窗在最前面、沒縮小時，回傳它的畫面區域（螢幕座標）
@@ -357,6 +416,10 @@ fn game_client_rect() -> Option<RECT> {
                 *t = name;
             }
         }
+        // Hyper-V 連線視窗：只鎖遠端畫面區（IHWindowClass），不含選單、工具列與狀態列
+        let is_vm = CLIP_TARGET.lock().map(|t| t.eq_ignore_ascii_case("vmconnect.exe")).unwrap_or(false)
+            && INNER_GAMES.lock().map(|l| l.iter().any(|g| g == "vmconnect.exe")).unwrap_or(false);
+        let h = if is_vm { find_child(h, "IHWindowClass").unwrap_or(h) } else { h };
         let mut r = RECT::default();
         GetClientRect(h, &mut r).ok()?;
         let mut tl = POINT { x: r.left, y: r.top };
@@ -369,6 +432,220 @@ fn game_client_rect() -> Option<RECT> {
         }
         Some(RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y })
     }
+}
+
+// ---------- 鎖定中的解鎖方式 ----------
+// 用 Raw Input 直接收實體鍵盤事件：遊戲或其他程式就算吃掉按鍵、攔截或轉移，這裡仍然看得到。
+// 解鎖後維持到「切到別的視窗、再切回來」才會重新鎖定。
+pub static UNLOCK_HK_ON: AtomicBool = AtomicBool::new(true);
+pub static UNLOCK_WIN_ON: AtomicBool = AtomicBool::new(true);
+// 快捷鍵清單：(修飾鍵 bit0 Ctrl、bit1 Alt、bit2 Shift, 主鍵 vk)，任何一組符合都解鎖
+static HOTKEYS: Mutex<Vec<(u32, u32)>> = Mutex::new(Vec::new());
+// 緊急解鎖：固定 Ctrl+Alt+Shift+Esc，不受任何設定影響（設定壞掉、快捷鍵清單清空也一定有效）
+pub const EMERGENCY_TEXT: &str = "Ctrl+Alt+Shift+Esc";
+// 錄製快捷鍵：開啟後下一個組合鍵會存進 REC_RESULT，而不是觸發解鎖
+pub static RECORDING: AtomicBool = AtomicBool::new(false);
+static REC_RESULT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn take_recorded() -> Option<String> {
+    REC_RESULT.lock().ok().and_then(|mut r| r.take())
+}
+// 已被解鎖的視窗（0 = 沒有）；最前面換成別的視窗就清掉
+static UNLOCKED_HWND: AtomicIsize = AtomicIsize::new(0);
+static MODS_HELD: AtomicU32 = AtomicU32::new(0);
+
+pub fn unlocked() -> bool {
+    UNLOCKED_HWND.load(Ordering::Relaxed) != 0
+}
+
+// 特殊鍵名稱 ↔ 虛擬鍵碼
+const SPECIAL_KEYS: [(&str, u32); 12] = [
+    ("PAUSE", 0x13), ("SCROLLLOCK", 0x91), ("INSERT", 0x2D), ("DELETE", 0x2E), ("HOME", 0x24), ("END", 0x23),
+    ("PAGEUP", 0x21), ("PAGEDOWN", 0x22), ("ESC", 0x1B), ("SPACE", 0x20), ("TAB", 0x09), ("BACKSPACE", 0x08),
+];
+
+fn key_name(vk: u32) -> Option<String> {
+    match vk {
+        0x30..=0x39 | 0x41..=0x5A => Some((vk as u8 as char).to_string()),
+        0x70..=0x7B => Some(format!("F{}", vk - 0x6F)),
+        _ => SPECIAL_KEYS.iter().find(|(_, v)| *v == vk).map(|(n, _)| {
+            let mut c = n.chars();
+            c.next().map(|f| f.to_string() + &c.as_str().to_lowercase()).unwrap_or_default()
+        }),
+    }
+}
+
+// 不加修飾鍵也能當快捷鍵的主鍵（不會誤吃正常輸入）：F1–F12、Pause、ScrollLock
+fn standalone_ok(vk: u32) -> bool {
+    matches!(vk, 0x70..=0x7B | 0x13 | 0x91)
+}
+
+fn format_hotkey(mods: u32, vk: u32) -> Option<String> {
+    let name = key_name(vk)?;
+    let mut parts: Vec<String> = Vec::new();
+    if mods & 1 != 0 { parts.push("Ctrl".into()); }
+    if mods & 2 != 0 { parts.push("Alt".into()); }
+    if mods & 4 != 0 { parts.push("Shift".into()); }
+    parts.push(name);
+    (mods != 0 || standalone_ok(vk)).then(|| parts.join("+"))
+}
+
+// "Ctrl+Alt+Q" → (修飾鍵, 虛擬鍵碼)；沒有修飾鍵時只允許 F1–F12、Pause、ScrollLock
+pub fn parse_hotkey(s: &str) -> Option<(u32, u32)> {
+    let (mut mods, mut vk) = (0u32, None);
+    for p in s.split('+').map(|p| p.trim().to_uppercase()) {
+        match p.as_str() {
+            "CTRL" | "CONTROL" => mods |= 1,
+            "ALT" => mods |= 2,
+            "SHIFT" => mods |= 4,
+            _ if vk.is_some() => return None,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => vk = Some(k.as_bytes()[0] as u32),
+            k if k.starts_with('F') && k[1..].parse::<u32>().is_ok() => {
+                let n: u32 = k[1..].parse().ok()?;
+                if !(1..=12).contains(&n) {
+                    return None;
+                }
+                vk = Some(0x6F + n);
+            }
+            k => vk = Some(SPECIAL_KEYS.iter().find(|(n, _)| *n == k)?.1),
+        }
+    }
+    let v = vk?;
+    (mods != 0 || standalone_ok(v)).then_some((mods, v))
+}
+
+pub fn set_unlock_hotkeys(list: &[String]) {
+    if let Ok(mut h) = HOTKEYS.lock() {
+        *h = list.iter().filter_map(|s| parse_hotkey(s)).collect();
+    }
+}
+
+// 立刻放開目前的鎖定
+fn unlock_now(why: &str) {
+    let h = LOCK_HWND.load(Ordering::Relaxed);
+    if h == 0 {
+        return;
+    }
+    UNLOCKED_HWND.store(h, Ordering::Relaxed);
+    LOCK_HWND.store(0, Ordering::Relaxed);
+    unsafe {
+        let _ = ClipCursor(None);
+    }
+    log(format!("解除鎖定：{}（切到其他視窗再切回來才會重新鎖定）", why));
+}
+
+// 診斷：鎖定中各來源收到幾筆按鍵事件（只算數量，不記錄內容）
+static EV_RAW: AtomicU64 = AtomicU64::new(0);
+static EV_HOOK: AtomicU64 = AtomicU64::new(0);
+
+fn on_key(vk: u16, down: bool, src: &str) {
+    if LOCK_HWND.load(Ordering::Relaxed) != 0 {
+        (if src == "raw" { &EV_RAW } else { &EV_HOOK }).fetch_add(1, Ordering::Relaxed);
+        if matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5) {
+            log(format!("  鎖定中 {} 按鍵 vk=0x{:02X} {}", src, vk, if down { "按下" } else { "放開" }));
+        }
+    }
+    let bit = match vk {
+        0x10 | 0xA0 | 0xA1 => 4,
+        0x11 | 0xA2 | 0xA3 => 1,
+        0x12 | 0xA4 | 0xA5 => 2,
+        _ => 0,
+    };
+    if bit != 0 {
+        if down {
+            MODS_HELD.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            MODS_HELD.fetch_and(!bit, Ordering::Relaxed);
+        }
+        return;
+    }
+    if !down {
+        return;
+    }
+    let mods = MODS_HELD.load(Ordering::Relaxed);
+    // 錄製中：把這個組合鍵存起來，不觸發任何解鎖
+    if RECORDING.load(Ordering::Relaxed) {
+        if vk != 0x5B && vk != 0x5C {
+            if let Some(s) = format_hotkey(mods, vk as u32) {
+                if let Ok(mut r) = REC_RESULT.lock() {
+                    *r = Some(s);
+                }
+                RECORDING.store(false, Ordering::Relaxed);
+            }
+        }
+        return;
+    }
+    // 緊急解鎖：固定組合，永遠有效
+    if vk == 0x1B && mods == 7 {
+        log("收到緊急解鎖組合".to_string());
+        unlock_now("緊急解鎖");
+        return;
+    }
+    // 來源重複（Raw Input 與鍵盤 hook 都會送進來）沒關係：解鎖本身可重複執行
+    if (vk == 0x5B || vk == 0x5C) && UNLOCK_WIN_ON.load(Ordering::Relaxed) {
+        log(format!("收到 Win 鍵（{}，{}）", src, if LOCK_HWND.load(Ordering::Relaxed) != 0 { "鎖定中" } else { "未鎖定" }));
+        unlock_now("按下 Win 鍵");
+    } else if UNLOCK_HK_ON.load(Ordering::Relaxed) && HOTKEYS.lock().map(|h| h.contains(&(mods, vk as u32))).unwrap_or(false) {
+        log(format!("收到解鎖快捷鍵（{}，{}）", src, if LOCK_HWND.load(Ordering::Relaxed) != 0 { "鎖定中" } else { "未鎖定" }));
+        unlock_now("快捷鍵");
+    }
+}
+
+// 低階鍵盤 hook：和 Raw Input 互為備援（兩邊任一收到都會解鎖）
+unsafe extern "system" fn kb_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let k = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+        let up = matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+        if (down || up) && k.vkCode < 0x100 {
+            on_key(k.vkCode as u16, down, "hook");
+        }
+    }
+    unsafe { CallNextHookEx(None, code, wp, lp) }
+}
+
+unsafe extern "system" fn raw_wnd(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows::Win32::UI::Input::*;
+    if msg == WM_INPUT {
+        let hri = HRAWINPUT(lp.0 as *mut _);
+        let hs = std::mem::size_of::<RAWINPUTHEADER>() as u32;
+        let mut size = 0u32;
+        if GetRawInputData(hri, RID_INPUT, None, &mut size, hs) == 0 && size > 0 {
+            let mut buf = vec![0u64; (size as usize).div_ceil(8)];
+            if GetRawInputData(hri, RID_INPUT, Some(buf.as_mut_ptr() as *mut _), &mut size, hs) == size {
+                let ri = &*(buf.as_ptr() as *const RAWINPUT);
+                if ri.header.dwType == RIM_TYPEKEYBOARD.0 {
+                    let k = ri.data.keyboard;
+                    on_key(k.VKey, k.Flags & 1 == 0, "raw"); // Flags bit0 = RI_KEY_BREAK
+                }
+            }
+        }
+    }
+    DefWindowProcW(h, msg, wp, lp)
+}
+
+fn spawn_raw_keys() {
+    std::thread::spawn(|| unsafe {
+        use windows::Win32::UI::Input::*;
+        let Ok(hinst) = GetModuleHandleW(PCWSTR::null()) else { return };
+        let class = w!("RuoRuoRawKeys");
+        let wc = WNDCLASSW { lpfnWndProc: Some(raw_wnd), hInstance: hinst.into(), lpszClassName: class, ..Default::default() };
+        RegisterClassW(&wc);
+        let Ok(win) = CreateWindowExW(WINDOW_EX_STYLE(0), class, w!(""), WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, Some(hinst.into()), None) else {
+            log("Raw Input 視窗建立失敗，無法使用解鎖快捷鍵".to_string());
+            return;
+        };
+        let dev = RAWINPUTDEVICE { usUsagePage: 1, usUsage: 6, dwFlags: RIDEV_INPUTSINK, hwndTarget: win };
+        if let Err(e) = RegisterRawInputDevices(&[dev], std::mem::size_of::<RAWINPUTDEVICE>() as u32) {
+            log(format!("Raw Input 註冊失敗 {}", e));
+            return;
+        }
+        let mut m = MSG::default();
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    });
 }
 
 pub fn release_clip() {
@@ -397,6 +674,21 @@ mod tests {
         // 正常的雙擊放行
         assert_eq!(c.event(0, true, 1225, 50, true), None);
         assert_eq!(c.event(0, false, 1300, 50, true), None);
+    }
+
+    #[test]
+    fn hotkey_parsing() {
+        assert_eq!(parse_hotkey("Ctrl+Alt+Q"), Some((3, 0x51)));
+        assert_eq!(parse_hotkey("shift+F5"), Some((4, 0x74)));
+        assert_eq!(parse_hotkey("Q"), None); // 一般按鍵一定要有修飾鍵
+        assert_eq!(parse_hotkey("Pause"), Some((0, 0x13))); // 這幾個可以單獨使用
+        assert_eq!(parse_hotkey("F9"), Some((0, 0x78)));
+        assert_eq!(parse_hotkey("Ctrl+Home"), Some((1, 0x24)));
+        assert_eq!(parse_hotkey("Ctrl+F13"), None);
+        assert_eq!(parse_hotkey("Ctrl+Alt"), None);
+        assert_eq!(parse_hotkey("Ctrl+A+B"), None);
+        assert_eq!(format_hotkey(7, 0x1B).as_deref(), Some("Ctrl+Alt+Shift+Esc"));
+        assert_eq!(parse_hotkey("Ctrl+Alt+Shift+Esc"), Some((7, 0x1B)));
     }
 
     #[test]

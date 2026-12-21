@@ -36,10 +36,8 @@ pub fn set_games(list: &[String]) {
 
 fn gaming() -> bool {
     let games = GAMES.lock().unwrap().clone();
-    let Ok(mut sys) = sysinfo::System::new() else { return true };
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
-    sys.processes().values().any(|p| {
-        let n = p.name().to_string_lossy();
+    let Some(all) = crate::procs::list() else { return true };
+    all.iter().any(|(_, n)| {
         n.eq_ignore_ascii_case("League of Legends.exe") || games.iter().any(|g| n.eq_ignore_ascii_case(g))
     })
 }

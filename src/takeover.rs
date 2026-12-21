@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::System::Threading::{CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, OpenProcess, SetEvent, TerminateProcess, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE, PROCESS_TERMINATE, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::ClipCursor;
 
 // 本程式（含舊名稱）的執行檔
@@ -20,14 +20,24 @@ fn alive() -> bool {
     }
 }
 
-fn others(sys: &mut sysinfo::System) -> Vec<sysinfo::Pid> {
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+fn others() -> Vec<u32> {
     let me = std::process::id();
-    sys.processes()
-        .iter()
-        .filter(|(pid, p)| pid.as_u32() != me && p.thread_kind().is_none() && NAMES.iter().any(|n| p.name().to_string_lossy().eq_ignore_ascii_case(n)))
-        .map(|(pid, _)| *pid)
+    crate::procs::list()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(pid, name)| *pid != me && NAMES.iter().any(|n| name.eq_ignore_ascii_case(n)))
+        .map(|(pid, _)| pid)
         .collect()
+}
+
+// 只對名稱符合本程式的 pid 開 handle
+fn kill(pid: u32) -> bool {
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) else { return false };
+        let ok = TerminateProcess(h, 1).is_ok();
+        let _ = CloseHandle(h);
+        ok
+    }
 }
 
 pub fn take_over() {
@@ -43,22 +53,18 @@ pub fn take_over() {
         std::thread::sleep(Duration::from_millis(100));
     }
     // 2. 還在的（沒回應或舊名稱的版本）直接關閉
-    if let Ok(mut sys) = sysinfo::System::new() {
-        let mut killed = false;
-        for pid in others(&mut sys) {
-            if let Some(p) = sys.process(pid) {
-                killed |= p.kill();
-            }
-        }
-        let t0 = Instant::now();
-        while killed && !others(&mut sys).is_empty() && t0.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        if killed {
-            // 被強制關閉的程式可能還沒放開滑鼠限制
-            unsafe {
-                let _ = ClipCursor(None);
-            }
+    let mut killed = false;
+    for pid in others() {
+        killed |= kill(pid);
+    }
+    let t0 = Instant::now();
+    while killed && !others().is_empty() && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if killed {
+        // 被強制關閉的程式可能還沒放開滑鼠限制
+        unsafe {
+            let _ = ClipCursor(None);
         }
     }
     // 3. 接手，並等下一個新個體的通知
